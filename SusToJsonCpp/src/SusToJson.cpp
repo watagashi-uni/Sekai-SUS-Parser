@@ -715,13 +715,26 @@ struct Converter {
     }
 
     void LoadEvent(const std::string& line) {
-        static const std::regex eventRegex("^#(\\d{3})([0-9a-z]{2}):(.+)");
-        static const std::regex longRegex("^#(\\d{3})(\\d{1})([0-9a-z]{1})([0-9a-z]{1}):(.+)");
-        std::smatch match;
-        if (std::regex_match(line, match, eventRegex)) {
-            int eventBar = ParseInt(match[1].str(), 0);
-            std::string eventType = match[2].str();
-            std::string data = ReplaceAll(match[3].str(), "\t", "");
+        const std::size_t colon = line.find(':');
+        if (line.empty() || line[0] != '#' || colon == std::string::npos || colon + 1 >= line.size()) {
+            return;
+        }
+        const std::string header = line.substr(1, colon - 1);
+        const std::string measure = header.substr(0, std::min<std::size_t>(3, header.size()));
+        const bool validMeasure = measure.size() == 3 && std::all_of(measure.begin(), measure.end(), [](unsigned char c) {
+            return c >= '0' && c <= '9';
+        });
+        const auto isLowerSusChar = [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z');
+        };
+        if (!validMeasure) {
+            return;
+        }
+
+        if (header.size() == 5 && isLowerSusChar(header[3]) && isLowerSusChar(header[4])) {
+            int eventBar = ParseInt(measure, 0);
+            std::string eventType = header.substr(3, 2);
+            std::string data = ReplaceAll(line.substr(colon + 1), "\t", "");
             bool skipEventDataWithSpeedRatio = Contains(data, ",") && (eventType == "02" || eventType == "08");
             if (!skipEventDataWithSpeedRatio && eventType == "02") {
                 CreateTimeSignatureEventBarData(eventBar, data);
@@ -735,12 +748,13 @@ struct Converter {
                 CreateNoteBarData(eventBar, laneType, lane, parsed.values, parsed.speedRatios, -1);
             }
         }
-        if (std::regex_match(line, match, longRegex)) {
-            int bar = ParseInt(match[1].str(), 0);
-            int laneType = ParseSusDigit(match[2].str()[0]);
-            int lane = GetNoteLine(match[3].str());
-            int longNo = ParseHexInt(match[4].str(), -1);
-            auto parsed = ParseNoteValues(ReplaceAll(match[5].str(), "\t", ""));
+        if (header.size() == 6 && header[3] >= '0' && header[3] <= '9'
+            && isLowerSusChar(header[4]) && isLowerSusChar(header[5])) {
+            int bar = ParseInt(measure, 0);
+            int laneType = ParseSusDigit(header[3]);
+            int lane = GetNoteLine(header.substr(4, 1));
+            int longNo = ParseHexInt(header.substr(5, 1), -1);
+            auto parsed = ParseNoteValues(ReplaceAll(line.substr(colon + 1), "\t", ""));
             CreateNoteBarData(bar, laneType, lane, parsed.values, parsed.speedRatios, longNo);
         }
     }
