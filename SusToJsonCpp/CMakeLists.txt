@@ -21,6 +21,15 @@ add_executable(sus_to_json
 
 target_link_libraries(sus_to_json PRIVATE sus_to_json_core)
 
+include(CTest)
+if(BUILD_TESTING AND NOT EMSCRIPTEN)
+    add_executable(sus_to_json_tests
+        tests/SusToJsonTests.cpp
+    )
+    target_link_libraries(sus_to_json_tests PRIVATE sus_to_json_core)
+    add_test(NAME sus_to_json_tests COMMAND sus_to_json_tests)
+endif()
+
 if(EMSCRIPTEN)
     add_executable(sus_to_json_wasm
         src/wasm.cpp

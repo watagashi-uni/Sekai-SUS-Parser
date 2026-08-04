@@ -1,6 +1,7 @@
 #include "SusToJson.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -298,23 +299,29 @@ static int ParseSusDigit(char c) {
 }
 
 static int ParseInt(const std::string& value, int defaultValue) {
-    try {
-        size_t pos = 0;
-        int result = std::stoi(value, &pos, 10);
-        return pos == value.size() ? result : defaultValue;
-    } catch (...) {
+    int result = 0;
+    const char* begin = value.data();
+    const char* end = begin + value.size();
+    const auto parsed = std::from_chars(begin, end, result, 10);
+    if (parsed.ec != std::errc() || parsed.ptr != end) {
         return defaultValue;
     }
+    return result;
 }
 
-static int ParseHexInt(const std::string& value, int defaultValue) {
-    try {
-        size_t pos = 0;
-        int result = std::stoi(value, &pos, 16);
-        return pos == value.size() ? result : defaultValue;
-    } catch (...) {
+static int ParseBase36Int(const std::string& value, int defaultValue) {
+    int result = 0;
+    if (value.empty()) {
         return defaultValue;
     }
+    for (char c : value) {
+        const int digit = ParseSusDigit(c);
+        if (digit < 0 || result > (std::numeric_limits<int>::max() - digit) / 36) {
+            return defaultValue;
+        }
+        result = result * 36 + digit;
+    }
+    return result;
 }
 
 static float ParseFloat(std::string value, float defaultValue) {
@@ -324,13 +331,16 @@ static float ParseFloat(std::string value, float defaultValue) {
     value.erase(std::find_if(value.rbegin(), value.rend(), [](unsigned char c) {
         return !std::isspace(c);
     }).base(), value.end());
-    try {
-        size_t pos = 0;
-        float result = std::stof(value, &pos);
-        return pos == value.size() ? result : defaultValue;
-    } catch (...) {
+    if (value.empty()) {
         return defaultValue;
     }
+    char* end = nullptr;
+    errno = 0;
+    const float result = std::strtof(value.c_str(), &end);
+    if (errno == ERANGE || end == value.c_str() || *end != '\0' || !std::isfinite(result)) {
+        return defaultValue;
+    }
+    return result;
 }
 
 static std::string ToLower(std::string value) {
@@ -753,7 +763,7 @@ struct Converter {
             int bar = ParseInt(measure, 0);
             int laneType = ParseSusDigit(header[3]);
             int lane = GetNoteLine(header.substr(4, 1));
-            int longNo = ParseHexInt(header.substr(5, 1), -1);
+            int longNo = ParseBase36Int(header.substr(5, 1), -1);
             auto parsed = ParseNoteValues(ReplaceAll(line.substr(colon + 1), "\t", ""));
             CreateNoteBarData(bar, laneType, lane, parsed.values, parsed.speedRatios, longNo);
         }
