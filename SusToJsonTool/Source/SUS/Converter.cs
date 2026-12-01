@@ -99,102 +99,66 @@ namespace Sekai.SUS
 
 		private void ConvertMusicEventList()
 		{
+			// iOS 7.1.0, 0x2C2FC58: sort each source list before the combined
+			// timeline. Equal-position events must retain List.Sort's tie behavior.
+			List<BpmInfo> bpms = new List<BpmInfo>(bpmInfos);
+			List<TimeSignatureInfo> signatures = new List<TimeSignatureInfo>(timeSignaturesInfos);
+			List<HighSpeedInfo> speeds = new List<HighSpeedInfo>(highSpeedInfos);
+			List<VolumeInfo> volumes = new List<VolumeInfo>(volumeInfos);
+			bpms.Sort((a, b) => a.bar != b.bar ? a.bar.CompareTo(b.bar) : a.barProgress.CompareTo(b.barProgress));
+			signatures.Sort((a, b) => a.StartBarIndex.CompareTo(b.StartBarIndex));
+			speeds.Sort((a, b) => a.BarIndex != b.BarIndex ? a.BarIndex.CompareTo(b.BarIndex) : a.TickOffset.CompareTo(b.TickOffset));
+			volumes.Sort((a, b) => a.BarIndex != b.BarIndex ? a.BarIndex.CompareTo(b.BarIndex) : a.TickOffset.CompareTo(b.TickOffset));
 			List<MusicBaseEventData> events = new List<MusicBaseEventData>();
-			if (!timeSignaturesInfos.Any(info => info.StartBarIndex == 0))
-			{
-				events.Add(new TimeSignatureEventData(0, DefaultTimeSignature));
-			}
-			foreach (TimeSignatureInfo info in timeSignaturesInfos)
+			foreach (TimeSignatureInfo info in signatures)
 			{
 				events.Add(new TimeSignatureEventData(info.StartBarIndex, info.TimeSignature));
 			}
-			if (!bpmInfos.Any(info => info.bar == 0 && Mathf.Approximately(info.barProgress, 0f)))
-			{
-				events.Add(new BpmEventData(0, 0f, DefaultBpm));
-			}
-			foreach (BpmInfo info in bpmInfos)
-			{
-				events.Add(new BpmEventData(info.bar, info.barProgress, info.bpm));
-			}
-			foreach (HighSpeedInfo info in highSpeedInfos)
+			foreach (HighSpeedInfo info in speeds)
 			{
 				events.Add(new HighSpeedEventData(info.BarIndex, info.TickOffset, info.SpeedRatio));
 			}
-			foreach (VolumeInfo info in volumeInfos)
+			foreach (VolumeInfo info in volumes)
 			{
 				events.Add(new VolumeEventData(info.BarIndex, info.TickOffset, info.Volume));
 			}
-
+			foreach (BpmInfo info in bpms)
+			{
+				events.Add(new BpmEventData(info.bar, info.barProgress, info.bpm));
+			}
+			events.Sort((a, b) => a.barIndex != b.barIndex ? a.barIndex.CompareTo(b.barIndex)
+				: GetBarProgress(a, signatures).CompareTo(GetBarProgress(b, signatures)));
 			List<MusicScoreInfo> scoreInfos = ConvertMusicInfo(events.ToArray(), new MusicScoreInfo(0, 0f, 0f, DefaultBpm, DefaultTimeSignature, DefaultSpeedRatio, DefaultSeVolume));
 			musicScore.SetMusicScoreInfo(scoreInfos.ToArray());
 		}
 
 		private List<MusicScoreInfo> ConvertMusicInfo(MusicBaseEventData[] array, MusicScoreInfo scoreInfo)
 		{
-			List<(MusicBaseEventData data, float progress)> events = new List<(MusicBaseEventData, float)>();
-			if (array != null)
+			// 0x2C31740: overwrite an exact position in the already sorted stream.
+			// Do not group approximately equal positions or add synthetic events.
+			List<MusicScoreInfo> scoreInfoList = new List<MusicScoreInfo>(array.Length);
+			foreach (MusicBaseEventData data in array)
 			{
-				foreach (MusicBaseEventData data in array)
+				float progress = data switch
 				{
-					if (data != null)
-					{
-						events.Add((data, Mathf.Max(0f, GetBarProgress(data, timeSignaturesInfos))));
-					}
-				}
-			}
-
-			if (events.Count == 0)
-			{
-				return new List<MusicScoreInfo> { scoreInfo };
-			}
-
-			events.Sort((left, right) =>
-			{
-				int compare = left.data.barIndex.CompareTo(right.data.barIndex);
-				if (compare != 0)
+					TimeSignatureEventData => 0f,
+					BpmEventData bpm => bpm.barProgress,
+					HighSpeedEventData speed => speed.tickOffset / scoreInfo.timeSignature / ticksPerBeat,
+					VolumeEventData volume => volume.tickOffset / scoreInfo.timeSignature / ticksPerBeat,
+					_ => 0f
+				};
+				int existing = scoreInfoList.FindIndex(info => info.bar == data.barIndex && info.barProgress.Equals(progress));
+				if (existing >= 0) scoreInfoList.RemoveAt(existing);
+				scoreInfo.bar = data.barIndex;
+				scoreInfo.barProgress = progress;
+				switch (data)
 				{
-					return compare;
+				case TimeSignatureEventData signature: scoreInfo.timeSignature = signature.timeSignature; break;
+				case BpmEventData bpm: scoreInfo.bpm = bpm.bpm; break;
+				case HighSpeedEventData speed: scoreInfo.speedRatio = speed.speedRatio; break;
+				case VolumeEventData volume: scoreInfo.seVolume = volume.seVolume; break;
 				}
-				compare = left.progress.CompareTo(right.progress);
-				return compare != 0 ? compare : GetEventPriority(left.data).CompareTo(GetEventPriority(right.data));
-			});
-
-			List<MusicScoreInfo> scoreInfoList = new List<MusicScoreInfo>();
-			float bpm = scoreInfo.bpm;
-			float timeSignature = scoreInfo.timeSignature;
-			float speedRatio = scoreInfo.speedRatio;
-			float seVolume = scoreInfo.seVolume;
-			int index = 0;
-			while (index < events.Count)
-			{
-				int bar = events[index].data.barIndex;
-				float progress = events[index].progress;
-				while (index < events.Count && events[index].data.barIndex == bar && Mathf.Approximately(events[index].progress, progress))
-				{
-					MusicBaseEventData data = events[index].data;
-					switch (data)
-					{
-					case TimeSignatureEventData timeSignatureEventData:
-						timeSignature = timeSignatureEventData.timeSignature;
-						break;
-					case BpmEventData bpmEventData:
-						bpm = bpmEventData.bpm;
-						break;
-					case HighSpeedEventData highSpeedEventData:
-						speedRatio = highSpeedEventData.speedRatio;
-						break;
-					case VolumeEventData volumeEventData:
-						seVolume = volumeEventData.seVolume;
-						break;
-					}
-					index++;
-				}
-				scoreInfoList.Add(new MusicScoreInfo(bar, progress, 0f, bpm, timeSignature, speedRatio, seVolume));
-			}
-
-			if (scoreInfoList.Count == 0 || scoreInfoList[0].bar != 0 || !Mathf.Approximately(scoreInfoList[0].barProgress, 0f))
-			{
-				scoreInfoList.Insert(0, scoreInfo);
+				scoreInfoList.Add(scoreInfo);
 			}
 			CalcTime(scoreInfoList);
 			return scoreInfoList;
@@ -207,17 +171,17 @@ namespace Sekai.SUS
 				return;
 			}
 
-			scoreInfoList.Sort(CompareMusicScoreInfoPosition);
-			float time = 0f;
+			// 0x2C31D9C: preserve single-precision operation order.
 			MusicScoreInfo previous = scoreInfoList[0];
-			previous.time = 0f;
+			float duration = previous.timeSignature * 60f / previous.bpm;
+			float time = duration * previous.bar + previous.barProgress * duration;
+			previous.time = time;
 			scoreInfoList[0] = previous;
 			for (int i = 1; i < scoreInfoList.Count; i++)
 			{
 				MusicScoreInfo current = scoreInfoList[i];
-				float deltaBars = current.bar - previous.bar + current.barProgress - previous.barProgress;
-				float bpm = previous.bpm <= 0f ? DefaultBpm : previous.bpm;
-				time += deltaBars * previous.timeSignature * 60f / bpm;
+				duration = previous.timeSignature * 60f / previous.bpm;
+				time += duration * (current.bar - previous.bar) + (current.barProgress - previous.barProgress) * duration;
 				current.time = time;
 				scoreInfoList[i] = current;
 				previous = current;
@@ -262,14 +226,6 @@ namespace Sekai.SUS
 			musicScoreNoteList.Clear();
 			ConvertNoteInfoDictionary(ref noteInfoDict, isNeedCombo);
 			ConvertNoteInfoDictionary(ref guideInfoDict, isNeedCombo);
-			foreach (LongNote note in tmpLong.Values)
-			{
-				note.SortNoteList();
-			}
-			foreach (GuideNote note in tmpGuide.Values)
-			{
-				note.SortNoteList();
-			}
 			musicScoreNoteList.Sort((left, right) => left.MusicScoreInfo.time.CompareTo(right.MusicScoreInfo.time));
 		}
 
@@ -341,13 +297,7 @@ namespace Sekai.SUS
 
 		private void ConvertNormalNote(ref int id, ref NoteInfo noteInfo, ref MusicScoreInfo info, ref int laneStart, ref int laneEnd, ref NoteCategory category, bool isNeedCombo)
 		{
-			NoteBase note = noteInfo.IsSkip
-				? new HiddenConnectionNote(info, id++, laneStart, laneEnd, category, noteInfo.Type, noteInfo.SpeedRatio, global::Sekai.LiveUtility.GetLaneOffset(category, liveBundleBuildData), noteInfo.LineType)
-				: new NormalNote(info, id++, laneStart, laneEnd, category, noteInfo.SpeedRatio, noteInfo.Type, global::Sekai.LiveUtility.GetLaneOffset(category, liveBundleBuildData));
-			if (noteInfo.IsSkip)
-			{
-				note.SetSkip(true);
-			}
+			NoteBase note = new NormalNote(info, id++, laneStart, laneEnd, category, noteInfo.SpeedRatio, noteInfo.Type, global::Sekai.LiveUtility.GetLaneOffset(category, liveBundleBuildData));
 			LongJoinCheck(ref noteInfo, ref note, isNeedCombo);
 		}
 
@@ -355,7 +305,7 @@ namespace Sekai.SUS
 		{
 			float laneOffset = global::Sekai.LiveUtility.GetLaneOffset(category, liveBundleBuildData);
 			float flickDistance = global::Sekai.LiveUtility.ScreenDpiToInch(liveBundleBuildData == null ? 0f : liveBundleBuildData.FlickDistance);
-			NoteBase note = new FlickNote(info, id++, laneStart, laneEnd, category, noteInfo.SpeedRatio, noteInfo.Type, noteInfo.Direction, laneOffset, flickDistance);
+			NoteBase note = new FlickNote(info, id++, laneStart, laneEnd, category, noteInfo.SpeedRatio, noteInfo.Type, ImportDirection(noteInfo.Direction), laneOffset, flickDistance);
 			LongJoinCheck(ref noteInfo, ref note, isNeedCombo);
 		}
 
@@ -373,37 +323,43 @@ namespace Sekai.SUS
 
 		private void ConvertGuideEndNote(ref int id, ref NoteInfo noteInfo, ref MusicScoreInfo info, ref int laneStart, ref int laneEnd, ref NoteCategory category)
 		{
-			NoteBase note = new GuideEndNote(info, id++, laneStart, laneEnd, category, liveBundleBuildData, noteInfo.Type, noteInfo.SpeedRatio, noteInfo.LineType);
+			NoteBase note = new GuideEndNote(info, id++, laneStart, laneEnd, category, liveBundleBuildData, noteInfo.Type, noteInfo.SpeedRatio, NoteLineType.Linear);
 			GuideJoinCheck(ref noteInfo, ref note);
 		}
 
 		private void ConvertGuideHiddenNote(ref int id, ref NoteInfo noteInfo, ref MusicScoreInfo info, ref int laneStart, ref int laneEnd, ref NoteCategory category)
 		{
-			NoteBase note = new GuideHiddenConnectionNote(info, id++, laneStart, laneEnd, category, liveBundleBuildData, noteInfo.Type, noteInfo.SpeedRatio, noteInfo.LineType);
-			GuideJoinCheck(ref noteInfo, ref note);
+			NoteType type = tmpGuide.TryGetValue(noteInfo.LongNo, out GuideNote parent) ? parent.Type : noteInfo.Type;
+			NoteBase note = new GuideHiddenConnectionNote(info, id++, laneStart, laneEnd, category, liveBundleBuildData, type, noteInfo.SpeedRatio, noteInfo.LineType);
+			note.SetSkip(noteInfo.IsSkip);
+			GuideConnectionCheck(noteInfo, note);
 		}
 
 		private void ConvertConnectionNote(ref int id, ref NoteInfo noteInfo, ref MusicScoreInfo info, ref int laneStart, ref int laneEnd, ref NoteCategory category)
 		{
-			NoteBase note = new ConnectionNote(info, id++, laneStart, laneEnd, category, noteInfo.Type, noteInfo.SpeedRatio, global::Sekai.LiveUtility.GetLaneOffset(category, liveBundleBuildData), noteInfo.LineType);
+			NoteType type = tmpLong.TryGetValue(noteInfo.LongNo, out LongNote parent) ? parent.Type : noteInfo.Type;
+			NoteBase note = new ConnectionNote(info, id++, laneStart, laneEnd, category, type, noteInfo.SpeedRatio, global::Sekai.LiveUtility.GetLaneOffset(category, liveBundleBuildData), noteInfo.LineType);
+			note.SetSkip(noteInfo.IsSkip);
 			LongConnectionCheck(noteInfo, note);
 		}
 
 		private void ConvertHiddenNote(ref int id, ref NoteInfo noteInfo, ref MusicScoreInfo info, ref int laneStart, ref int laneEnd, ref NoteCategory category)
 		{
-			NoteBase note = new HiddenConnectionNote(info, id++, laneStart, laneEnd, category, noteInfo.Type, noteInfo.SpeedRatio, global::Sekai.LiveUtility.GetLaneOffset(category, liveBundleBuildData), noteInfo.LineType);
+			NoteType type = tmpLong.TryGetValue(noteInfo.LongNo, out LongNote parent) ? parent.Type : noteInfo.Type;
+			NoteBase note = new HiddenConnectionNote(info, id++, laneStart, laneEnd, category, type, noteInfo.SpeedRatio, global::Sekai.LiveUtility.GetLaneOffset(category, liveBundleBuildData), noteInfo.LineType);
+			note.SetSkip(noteInfo.IsSkip);
 			LongConnectionCheck(noteInfo, note);
 		}
 
 		private void ConvertFrictionNote(ref int id, ref NoteInfo noteInfo, ref MusicScoreInfo info, ref int laneStart, ref int laneEnd, ref NoteCategory category, bool isNeedCombo)
 		{
-			NoteBase note = new FrictionNote(info, id++, laneStart, laneEnd, category, liveBundleBuildData, noteInfo.Type, noteInfo.SpeedRatio, noteInfo.LineType);
+			NoteBase note = new FrictionNote(info, id++, laneStart, laneEnd, category, liveBundleBuildData, noteInfo.Type, noteInfo.SpeedRatio, NoteLineType.Linear);
 			LongJoinCheck(ref noteInfo, ref note, isNeedCombo);
 		}
 
 		private void ConvertFrictionHideNote(ref int id, ref NoteInfo noteInfo, ref MusicScoreInfo info, ref int laneStart, ref int laneEnd, ref NoteCategory category, bool isNeedCombo)
 		{
-			NoteBase note = new FrictionHideNote(info, id++, laneStart, laneEnd, category, liveBundleBuildData, noteInfo.Type, noteInfo.SpeedRatio, noteInfo.LineType);
+			NoteBase note = new FrictionHideNote(info, id++, laneStart, laneEnd, category, liveBundleBuildData, noteInfo.Type, noteInfo.SpeedRatio, NoteLineType.Linear);
 			LongJoinCheck(ref noteInfo, ref note, isNeedCombo);
 		}
 
@@ -423,8 +379,20 @@ namespace Sekai.SUS
 		{
 			float laneOffset = global::Sekai.LiveUtility.GetLaneOffset(category, liveBundleBuildData);
 			float flickDistance = global::Sekai.LiveUtility.ScreenDpiToInch(liveBundleBuildData == null ? 0f : liveBundleBuildData.FlickDistance);
-			NoteBase note = new FrictionFlickNote(info, id++, laneStart, laneEnd, category, noteInfo.SpeedRatio, noteInfo.Type, noteInfo.Direction, flickDistance, laneOffset);
+			NoteBase note = new FrictionFlickNote(info, id++, laneStart, laneEnd, category, noteInfo.SpeedRatio, noteInfo.Type, ImportDirection(noteInfo.Direction), flickDistance, laneOffset);
 			LongJoinCheck(ref noteInfo, ref note, isNeedCombo);
+		}
+
+		private NoteDirection ImportDirection(NoteDirection direction)
+		{
+			// 0x2C33A6C / 0x2C34CA4: mirror both the lane and flick direction.
+			if (!isMirror) return direction;
+			return direction switch
+			{
+				NoteDirection.Left => NoteDirection.Right,
+				NoteDirection.Right => NoteDirection.Left,
+				_ => NoteDirection.Default
+			};
 		}
 
 		private void ConvertEventList()
@@ -459,30 +427,22 @@ namespace Sekai.SUS
 
 		private void LongJoinCheck(ref NoteInfo noteInfo, ref NoteBase note, bool isNeedCombo)
 		{
-			if (noteInfo.LongNo == -1)
+			// 0x2C354D8: a join closes the active channel, even if the joining
+			// note is itself a new long start. Connection points use a different path.
+			if (tmpLong.TryGetValue(noteInfo.LongNo, out LongNote parent))
 			{
-				SameTimingCheck(ref note);
-				musicScoreNoteList.Add(note);
-				return;
+				AddComboNote(noteInfo, note, isNeedCombo, parent, liveBundleBuildData.LongNoteComboBeat, liveBundleBuildData, musicScore.musicScoreInfoArray);
+				parent.AddNoteListAndSetupChildNote(note);
+				note.SetParentNote(parent);
+				tmpLong.Remove(noteInfo.LongNo);
 			}
-
-			if (note is LongNote longRoot && (noteInfo.Category == NoteCategory.Long || noteInfo.Category == NoteCategory.FrictionLong || noteInfo.Category == NoteCategory.FrictionHideLong))
+			if (!IsSameTimingSuppressedLongChild(note)) SameTimingCheck(ref note);
+			if (note is LongNote longRoot)
 			{
 				tmpLong[noteInfo.LongNo] = longRoot;
-				SameTimingCheck(ref note);
 				musicScoreNoteList.Add(note);
-				return;
 			}
-
-			LongConnectionCheck(noteInfo, note);
-			if (note.ParentNote is LongNote parent)
-			{
-				AddComboNote(noteInfo, note, isNeedCombo, parent, liveBundleBuildData == null ? 0 : liveBundleBuildData.LongNoteComboBeat, liveBundleBuildData, musicScore.musicScoreInfoArray);
-			}
-			if (!IsSameTimingSuppressedLongChild(note))
-			{
-				SameTimingCheck(ref note);
-			}
+			else if (note.ParentNote == null) musicScoreNoteList.Add(note);
 		}
 
 		private static void AddComboNote(NoteInfo noteInfo, NoteBase note, bool isNeedCombo, LongNote longNote, int longNoteComboBeat, LiveBundleBuildData liveBundleBuildData, MusicScoreInfo[] musicScoreInfoArray)
@@ -497,72 +457,35 @@ namespace Sekai.SUS
 			for (int i = startIndex; i <= endIndex; i++)
 			{
 				MusicScoreInfo comboInfo = MusicScore.GenerateNoteMusicScoreInfo(i / longNoteComboBeat, i % longNoteComboBeat / (float)longNoteComboBeat, musicScoreInfoArray);
-				LongHoldCombo combo = new LongHoldCombo(comboInfo, longNote.Type, 0, longNote.speedRatio, global::Sekai.LiveUtility.GetLaneOffset(NoteCategory.Combo, liveBundleBuildData));
-				combo.SetSkip(true);
+				LongHoldCombo combo = new LongHoldCombo(comboInfo, longNote.Type, 0, noteInfo.SpeedRatio, global::Sekai.LiveUtility.GetLaneOffset(NoteCategory.Combo, liveBundleBuildData));
 				longNote.AddHoldCombo(combo);
 			}
-			longNote.SortNoteList();
 		}
 
 		private void GuideJoinCheck(ref NoteInfo noteInfo, ref NoteBase note)
 		{
-			if (noteInfo.LongNo == -1)
+			if (tmpGuide.TryGetValue(noteInfo.LongNo, out GuideNote parent))
 			{
-				musicScoreNoteList.Add(note);
-				return;
+				parent.AddNoteListAndSetupChildNote(note);
+				note.SetParentNote(parent);
+				tmpGuide.Remove(noteInfo.LongNo);
 			}
-
-			if (note is GuideNote guideRoot && noteInfo.Category == NoteCategory.Guide)
+			if (note is GuideNote guideRoot)
 			{
 				tmpGuide[noteInfo.LongNo] = guideRoot;
 				musicScoreNoteList.Add(note);
-				return;
 			}
-			GuideConnectionCheck(noteInfo, note);
+			else if (note.ParentNote == null) musicScoreNoteList.Add(note);
 		}
 
 		private void LongConnectionCheck(NoteInfo noteInfo, NoteBase note)
 		{
-			if (noteInfo.LongNo == -1 || !tmpLong.TryGetValue(noteInfo.LongNo, out LongNote parent))
-			{
-				musicScoreNoteList.Add(note);
-				return;
-			}
-
-			if (noteInfo.Category == NoteCategory.Connection || noteInfo.Category == NoteCategory.Hidden || noteInfo.Category == NoteCategory.Skip)
-			{
-				parent.AddConnectionNote(note);
-				if (noteInfo.IsSkip)
-				{
-					note.SetSkip(true);
-				}
-			}
-			else
-			{
-				note.SetParentNote(parent);
-				parent.AddNoteListAndSetupChildNote(note);
-			}
-			parent.SortNoteList();
+			if (tmpLong.TryGetValue(noteInfo.LongNo, out LongNote parent)) parent.AddConnectionNote(note);
 		}
 
 		private void GuideConnectionCheck(NoteInfo noteInfo, NoteBase note)
 		{
-			if (noteInfo.LongNo == -1 || !tmpGuide.TryGetValue(noteInfo.LongNo, out GuideNote parent))
-			{
-				musicScoreNoteList.Add(note);
-				return;
-			}
-
-			if (noteInfo.Category == NoteCategory.GuideHidden)
-			{
-				parent.AddConnectionNote(note);
-			}
-			else
-			{
-				note.SetParentNote(parent);
-				parent.AddNoteListAndSetupChildNote(note);
-			}
-			parent.SortNoteList();
+			if (tmpGuide.TryGetValue(noteInfo.LongNo, out GuideNote parent)) parent.AddConnectionNote(note);
 		}
 
 		private void SameTimingCheck(ref NoteBase note)
@@ -647,10 +570,7 @@ namespace Sekai.SUS
 			if (line.Contains("#REQUEST \"ticks_per_beat"))
 			{
 				Match match = TicksPerBeatRegex.Match(line.Replace("\"", string.Empty));
-				if (match.Success)
-				{
-					ticksPerBeat = ParseInt(match.Groups["ticks_per_beat"].Value, ticksPerBeat);
-				}
+				ticksPerBeat = ParseInt(match.Groups["ticks_per_beat"].Value);
 				return false;
 			}
 			if (line.Contains("#TIL00"))
@@ -676,31 +596,33 @@ namespace Sekai.SUS
 			Match match = BpmRegex.Match(lineStr);
 			if (match.Success)
 			{
-				bpmMap[match.Groups["bpm_id"].Value] = ParseFloat(match.Groups["bpm"].Value, DefaultBpm);
+				bpmMap[match.Groups["bpm_id"].Value] = ParseFloat(match.Groups["bpm"].Value);
 			}
 		}
 
 		private void LoadHighSpeedInfo(string lineStr)
 		{
-			string normalized = lineStr.Replace("\"", string.Empty).Replace("#TIL00:", string.Empty).Replace(",", "\r").Trim();
+			string normalized = lineStr.Replace("\"", string.Empty).Replace("#TIL00: ", string.Empty).Replace(", ", "\r");
+			highSpeedInfos.Clear();
 			foreach (Match match in HighSpeedRegex.Matches(normalized))
 			{
 				highSpeedInfos.Add(new HighSpeedInfo(
-					ParseInt(match.Groups["barIndex"].Value, 0),
-					ParseInt(match.Groups["tickOffset"].Value, 0),
-					ParseFloat(match.Groups["speedRatio"].Value, DefaultSpeedRatio)));
+					ParseInt(match.Groups["barIndex"].Value),
+					ParseInt(match.Groups["tickOffset"].Value),
+					ParseFloat(match.Groups["speedRatio"].Value)));
 			}
 		}
 
 		private void LoadVolumeInfo(string lineStr)
 		{
-			string normalized = lineStr.Replace("\"", string.Empty).Replace("#VOLUME:", string.Empty).Replace(",", "\r").Trim();
+			string normalized = lineStr.Replace("\"", string.Empty).Replace("#VOLUME: ", string.Empty).Replace(", ", "\r");
+			volumeInfos.Clear();
 			foreach (Match match in VolumeRegex.Matches(normalized))
 			{
 				volumeInfos.Add(new VolumeInfo(
-					ParseInt(match.Groups["barIndex"].Value, 0),
-					ParseInt(match.Groups["tickOffset"].Value, 0),
-					ParseFloat(match.Groups["volume"].Value, DefaultSeVolume)));
+					ParseInt(match.Groups["barIndex"].Value),
+					ParseInt(match.Groups["tickOffset"].Value),
+					ParseFloat(match.Groups["volume"].Value)));
 			}
 		}
 
@@ -709,9 +631,10 @@ namespace Sekai.SUS
 			Match eventMatch = EventNotesRegex.Match(lineStr);
 			if (eventMatch.Success)
 			{
-				int eventBar = ParseInt(eventMatch.Groups["bar"].Value, 0);
+				int eventBar = ParseInt(eventMatch.Groups["bar"].Value);
 				string eventType = eventMatch.Groups["event_type"].Value;
-				string data = eventMatch.Groups["data"].Value.Replace("\t", string.Empty);
+				string data = eventMatch.Groups["data"].Value.Replace("\r", string.Empty);
+				if (!data.Contains(',')) data = data.Replace(" ", string.Empty);
 				bool skipEventDataWithSpeedRatio = data.Contains(",") && (eventType == "02" || eventType == "08");
 				if (!skipEventDataWithSpeedRatio && eventType == "02")
 				{
@@ -724,7 +647,7 @@ namespace Sekai.SUS
 				}
 				else if (!skipEventDataWithSpeedRatio && eventType.Length >= 2)
 				{
-					int laneTypeValue = ParseSusDigit(eventType[0]);
+					int laneTypeValue = ParseInt(eventType[0].ToString());
 					int laneValue = GetNoteLine(eventType[1].ToString());
 					ParseNoteValues(data, out string[] noteValues, out float[] noteSpeedRatios);
 					CreateBarData(eventBar, laneTypeValue, laneValue, noteValues, noteSpeedRatios);
@@ -734,11 +657,11 @@ namespace Sekai.SUS
 			Match longMatch = EventLongNotesRegex.Match(lineStr);
 			if (longMatch.Success)
 			{
-				int bar = ParseInt(longMatch.Groups["bar"].Value, 0);
-				int laneType = ParseSusDigit(longMatch.Groups["noteType"].Value[0]);
+				int bar = ParseInt(longMatch.Groups["bar"].Value);
+				int laneType = ParseInt(longMatch.Groups["noteType"].Value);
 				int lane = GetNoteLine(longMatch.Groups["lineNo"].Value);
-				int parsedLongNo = ParseHexInt(longMatch.Groups["longNo"].Value, -1);
-				ParseNoteValues(longMatch.Groups["data"].Value.Replace("\t", string.Empty), out string[] values, out float[] speedRatios);
+				int parsedLongNo = ParseHexInt(longMatch.Groups["longNo"].Value);
+				ParseNoteValues(longMatch.Groups["data"].Value.Replace("\r", string.Empty), out string[] values, out float[] speedRatios);
 				CreateNoteBarData(bar, laneType, lane, values, speedRatios, parsedLongNo);
 			}
 		}
@@ -749,7 +672,7 @@ namespace Sekai.SUS
 			{
 				return;
 			}
-			timeSignaturesInfos.Add(new TimeSignatureInfo(ParseFloat(data, DefaultTimeSignature), bar));
+			timeSignaturesInfos.Add(new TimeSignatureInfo(ParseFloat(data), bar));
 		}
 
 		private void CreateBpmEventBarData(int bar, string[] values)
@@ -765,7 +688,7 @@ namespace Sekai.SUS
 				{
 					continue;
 				}
-				if (bpmMap.TryGetValue(value.ToUpperInvariant(), out float bpm) || bpmMap.TryGetValue(value, out bpm))
+				if (bpmMap.TryGetValue(value, out float bpm))
 				{
 					bpmInfos.Add(new BpmInfo(bpm, bar, i / (float)values.Length));
 				}
@@ -790,8 +713,8 @@ namespace Sekai.SUS
 				{
 					continue;
 				}
-				int noteCode = ParseSusDigit(value[0]);
-				int width = value.Length > 1 ? GetNoteWidth(value[1].ToString()) : -1;
+				int noteCode = ParseInt(value[0].ToString());
+				int width = GetNoteWidth(value[1].ToString());
 				float barProgress = i / (float)values.Length;
 				float speedRatio = speedRatios != null && i < speedRatios.Length ? speedRatios[i] : DefaultSpeedRatio;
 
@@ -1056,7 +979,9 @@ namespace Sekai.SUS
 				{
 					continue;
 				}
-				float rawWidthProgress = (viewNote.MusicScoreInfo.time - startNote.MusicScoreInfo.time)
+				// 0x2C392F0: remaining time, not elapsed time. Reversing this
+				// numerator makes hidden relay points interpolate widths backwards.
+				float rawWidthProgress = (endNote.MusicScoreInfo.time - viewNote.MusicScoreInfo.time)
 					/ (endNote.MusicScoreInfo.time - startNote.MusicScoreInfo.time);
 				float widthProgress = 1f - Mathf.Clamp01(rawWidthProgress);
 				float lineProgress = LiveConfig.GetNoteLineParentProgress(viewNote.MusicScoreInfo.time, startNote, endNote);
@@ -1084,14 +1009,13 @@ namespace Sekai.SUS
 
 		static Converter()
 		{
-			string floatPattern = @"[-+]?(?:\d+(?:\.\d*)?|\.\d+)";
 			EventNotesRegex = new Regex("^#(?<bar>\\d{3})(?<event_type>[0-9a-z]{2}):(?<data>.+)", RegexOptions.Compiled);
 			NotesSpeedRatioRegex = new Regex(@"(?<data>[0-9a-z]{2}),(?<speedRatio>[-]*[0-9]+.?[0-9]*) ", RegexOptions.Compiled);
 			EventLongNotesRegex = new Regex("^#(?<bar>\\d{3})(?<noteType>\\d{1})(?<lineNo>[0-9a-z]{1})(?<longNo>[0-9a-z]{1}):(?<data>.+)", RegexOptions.Compiled);
 			BpmRegex = new Regex("^#BPM(?<bpm_id>[0-9A-Z]{2}):(?<bpm>.+)", RegexOptions.Compiled);
-			VolumeRegex = new Regex($@"(?<barIndex>\d+)'(?<tickOffset>\d+):(?<volume>{floatPattern})(?:\r|$)", RegexOptions.Compiled);
+			VolumeRegex = new Regex(@"(?<barIndex>\d*)'(?<tickOffset>[0-9]*):(?<volume>[-+]?\d*.\d*)[\r]", RegexOptions.Compiled);
 			TicksPerBeatRegex = new Regex("^#REQUEST ticks_per_beat (?<ticks_per_beat>\\d+)", RegexOptions.Compiled);
-			HighSpeedRegex = new Regex($@"(?<barIndex>\d+)'(?<tickOffset>\d+):(?<speedRatio>{floatPattern})(?:\r|$)", RegexOptions.Compiled);
+			HighSpeedRegex = new Regex(@"(?<barIndex>\d*)'(?<tickOffset>[0-9]*):(?<speedRatio>[-+]?\d*.\d*)[\r]", RegexOptions.Compiled);
 		}
 
 		private void ResetState()
@@ -1122,40 +1046,16 @@ namespace Sekai.SUS
 			return _cachedLiveBundleBuildData;
 		}
 
-		private static int GetEventPriority(MusicBaseEventData data)
-		{
-			return data switch
-			{
-				TimeSignatureEventData => 0,
-				BpmEventData => 1,
-				HighSpeedEventData => 2,
-				VolumeEventData => 3,
-				_ => 4
-			};
-		}
-
-		private static int CompareMusicScoreInfoPosition(MusicScoreInfo left, MusicScoreInfo right)
-		{
-			int compare = left.bar.CompareTo(right.bar);
-			return compare != 0 ? compare : left.barProgress.CompareTo(right.barProgress);
-		}
-
 		private float GetTickOffsetBarProgress(int barIndex, int tickOffset, List<TimeSignatureInfo> timeSignatureList)
 		{
-			float timeSignature = DefaultTimeSignature;
-			if (timeSignatureList != null)
+			float timeSignature = timeSignatureList[0].TimeSignature;
+			for (int i = 1; i < timeSignatureList.Count; i++)
 			{
-				foreach (TimeSignatureInfo info in timeSignatureList.OrderBy(value => value.StartBarIndex))
-				{
-					if (info.StartBarIndex > barIndex)
-					{
-						break;
-					}
-					timeSignature = info.TimeSignature;
-				}
+				TimeSignatureInfo info = timeSignatureList[i];
+				if (info.StartBarIndex > barIndex) break;
+				timeSignature = info.TimeSignature;
 			}
-			float barTicks = timeSignature * ticksPerBeat;
-			return barTicks <= 0f ? 0f : tickOffset / barTicks;
+			return tickOffset / timeSignature / ticksPerBeat;
 		}
 
 		private void AddNoteInfoToDictionary(Dictionary<float, Dictionary<int, NoteInfo>> target, int bar, float barProgress, int lane, int width, NoteCategory category, float speedRatio, NoteType type, NoteDirection direction, NoteLineType lineType, int longNoValue)
@@ -1205,68 +1105,37 @@ namespace Sekai.SUS
 					{
 						continue;
 					}
-					valueList.Add(match.Groups["data"].Value.ToLowerInvariant());
-					speedList.Add(ParseFloat(match.Groups["speedRatio"].Value, DefaultSpeedRatio));
+					valueList.Add(match.Groups["data"].Value);
+					speedList.Add(ParseFloat(match.Groups["speedRatio"].Value));
 				}
 				values = valueList.ToArray();
 				speedRatios = speedList.ToArray();
 				return;
 			}
 
-			int i = 0;
-			while (i < data.Length)
+			// CP.TextUtility.SubstringAtCount: fixed-size chunks, including a
+			// final short token. Do not silently skip whitespace or invalid bytes.
+			for (int i = 0; i < data.Length; i += 2)
 			{
-				while (i < data.Length && char.IsWhiteSpace(data[i]))
-				{
-					i++;
-				}
-				if (i + 1 >= data.Length || !IsSusChar(data[i]) || !IsSusChar(data[i + 1]))
-				{
-					i++;
-					continue;
-				}
-
-				valueList.Add(data.Substring(i, 2).ToLowerInvariant());
-				i += 2;
+				valueList.Add(data.Substring(i, Math.Min(2, data.Length - i)));
 			}
 			values = valueList.ToArray();
 			speedRatios = null;
 		}
 
-		private static bool IsSusChar(char value)
+		private static int ParseInt(string value)
 		{
-			value = char.ToLowerInvariant(value);
-			return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'z');
+			return int.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
 		}
 
-		private static int ParseSusDigit(char value)
+		private static int ParseHexInt(string value)
 		{
-			value = char.ToLowerInvariant(value);
-			if (value >= '0' && value <= '9')
-			{
-				return value - '0';
-			}
-			if (value >= 'a' && value <= 'z')
-			{
-				return value - 'a' + 10;
-			}
-			return -1;
+			return int.Parse(value, NumberStyles.HexNumber, CultureInfo.InvariantCulture);
 		}
 
-		private static int ParseInt(string value, int defaultValue)
+		private static float ParseFloat(string value)
 		{
-			return int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int result) ? result : defaultValue;
-		}
-
-		private static int ParseHexInt(string value, int defaultValue)
-		{
-			return int.TryParse(value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int result) ? result : defaultValue;
-		}
-
-		private static float ParseFloat(string value, float defaultValue)
-		{
-			value = value?.Trim();
-			return float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out float result) ? result : defaultValue;
+			return float.Parse(value, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture);
 		}
 
 		private void SetPairNotes()

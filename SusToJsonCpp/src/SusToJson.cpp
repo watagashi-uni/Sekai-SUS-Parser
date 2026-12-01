@@ -1,7 +1,6 @@
 #include "SusToJson.hpp"
 
 #include <algorithm>
-#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -13,6 +12,7 @@
 #include <memory>
 #include <regex>
 #include <sstream>
+#include <stdexcept>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -282,10 +282,6 @@ static std::int64_t RoundToInt64(double value) {
     return static_cast<std::int64_t>(std::nearbyint(value));
 }
 
-static bool IsSusChar(char c) {
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z');
-}
 
 static int ParseSusDigit(char c) {
     c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -298,33 +294,36 @@ static int ParseSusDigit(char c) {
     return -1;
 }
 
-static int ParseInt(const std::string& value, int defaultValue) {
+static int ParseInt(std::string value) {
+    value.erase(value.begin(), std::find_if(value.begin(), value.end(), [](unsigned char c) { return !std::isspace(c); }));
+    value.erase(std::find_if(value.rbegin(), value.rend(), [](unsigned char c) { return !std::isspace(c); }).base(), value.end());
+    if (!value.empty() && value[0] == '+') value.erase(0, 1);
     int result = 0;
     const char* begin = value.data();
     const char* end = begin + value.size();
     const auto parsed = std::from_chars(begin, end, result, 10);
     if (parsed.ec != std::errc() || parsed.ptr != end) {
-        return defaultValue;
+        throw std::invalid_argument("Invalid integer in SUS data.");
     }
     return result;
 }
 
-static int ParseBase36Int(const std::string& value, int defaultValue) {
+static int ParseHexInt(const std::string& value) {
     int result = 0;
     if (value.empty()) {
-        return defaultValue;
+        throw std::invalid_argument("Invalid hexadecimal SUS channel.");
     }
     for (char c : value) {
         const int digit = ParseSusDigit(c);
-        if (digit < 0 || result > (std::numeric_limits<int>::max() - digit) / 36) {
-            return defaultValue;
+        if (digit < 0 || digit >= 16 || result > (std::numeric_limits<int>::max() - digit) / 16) {
+            throw std::invalid_argument("Invalid hexadecimal SUS channel.");
         }
-        result = result * 36 + digit;
+        result = result * 16 + digit;
     }
     return result;
 }
 
-static float ParseFloat(std::string value, float defaultValue) {
+static float ParseFloat(std::string value) {
     value.erase(value.begin(), std::find_if(value.begin(), value.end(), [](unsigned char c) {
         return !std::isspace(c);
     }));
@@ -332,30 +331,17 @@ static float ParseFloat(std::string value, float defaultValue) {
         return !std::isspace(c);
     }).base(), value.end());
     if (value.empty()) {
-        return defaultValue;
+        throw std::invalid_argument("Invalid floating-point value in SUS data.");
     }
+    value.erase(std::remove(value.begin(), value.end(), ','), value.end());
     char* end = nullptr;
-    errno = 0;
     const float result = std::strtof(value.c_str(), &end);
-    if (errno == ERANGE || end == value.c_str() || *end != '\0' || !std::isfinite(result)) {
-        return defaultValue;
+    if (end == value.c_str() || *end != '\0') {
+        throw std::invalid_argument("Invalid floating-point value in SUS data.");
     }
     return result;
 }
 
-static std::string ToLower(std::string value) {
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return value;
-}
-
-static std::string ToUpper(std::string value) {
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
-        return static_cast<char>(std::toupper(c));
-    });
-    return value;
-}
 
 static std::string ReplaceAll(std::string value, const std::string& from, const std::string& to) {
     size_t pos = 0;
@@ -413,9 +399,8 @@ static int GetNoteWidth(const std::string& noteWidth) {
 }
 
 static std::string FormatFloat(float value) {
-    if (std::isnan(value) || std::isinf(value)) {
-        return "0.0";
-    }
+    if (std::isnan(value)) return "\"NaN\"";
+    if (std::isinf(value)) return value < 0 ? "\"-Infinity\"" : "\"Infinity\"";
     char buffer[64];
     auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
     std::string out;
@@ -476,22 +461,24 @@ static int NextJsonId(int& idCounter) {
 }
 
 static int CompareFloat(float left, float right) {
+    if (std::isnan(left)) return std::isnan(right) ? 0 : -1;
+    if (std::isnan(right)) return 1;
     if (left < right) return -1;
     if (left > right) return 1;
     return 0;
 }
 
-static void SwapIfGreater(std::vector<NoteNode*>& values, int a, int b) {
-    if (a != b && CompareFloat(values[a]->info.time, values[b]->info.time) > 0) {
-        std::swap(values[a], values[b]);
-    }
+template<typename T, typename Compare>
+static void SwapIfGreater(std::vector<T>& values, int a, int b, Compare compare) {
+    if (a != b && compare(values[a], values[b]) > 0) std::swap(values[a], values[b]);
 }
 
-static void DotNetInsertionSort(std::vector<NoteNode*>& values, int lo, int hi) {
+template<typename T, typename Compare>
+static void DotNetInsertionSort(std::vector<T>& values, int lo, int hi, Compare compare) {
     for (int i = lo; i < hi; ++i) {
-        NoteNode* t = values[i + 1];
+        T t = values[i + 1];
         int j = i;
-        while (j >= lo && CompareFloat(t->info.time, values[j]->info.time) < 0) {
+        while (j >= lo && compare(t, values[j]) < 0) {
             values[j + 1] = values[j];
             --j;
         }
@@ -499,102 +486,87 @@ static void DotNetInsertionSort(std::vector<NoteNode*>& values, int lo, int hi) 
     }
 }
 
-static void DotNetDownHeap(std::vector<NoteNode*>& values, int i, int n, int lo) {
-    NoteNode* d = values[lo + i - 1];
+template<typename T, typename Compare>
+static void DotNetDownHeap(std::vector<T>& values, int i, int n, int lo, Compare compare) {
+    T d = values[lo + i - 1];
     while (i <= n / 2) {
         int child = 2 * i;
-        if (child < n && CompareFloat(values[lo + child - 1]->info.time, values[lo + child]->info.time) < 0) {
-            ++child;
-        }
-        if (CompareFloat(d->info.time, values[lo + child - 1]->info.time) >= 0) {
-            break;
-        }
+        if (child < n && compare(values[lo + child - 1], values[lo + child]) < 0) ++child;
+        if (compare(d, values[lo + child - 1]) >= 0) break;
         values[lo + i - 1] = values[lo + child - 1];
         i = child;
     }
     values[lo + i - 1] = d;
 }
 
-static void DotNetHeapSort(std::vector<NoteNode*>& values, int lo, int hi) {
+template<typename T, typename Compare>
+static void DotNetHeapSort(std::vector<T>& values, int lo, int hi, Compare compare) {
     int n = hi - lo + 1;
-    for (int i = n / 2; i >= 1; --i) {
-        DotNetDownHeap(values, i, n, lo);
-    }
+    for (int i = n / 2; i >= 1; --i) DotNetDownHeap(values, i, n, lo, compare);
     for (int i = n; i > 1; --i) {
         std::swap(values[lo], values[lo + i - 1]);
-        DotNetDownHeap(values, 1, i - 1, lo);
+        DotNetDownHeap(values, 1, i - 1, lo, compare);
     }
 }
 
-static int DotNetPickPivotAndPartition(std::vector<NoteNode*>& values, int lo, int hi) {
+template<typename T, typename Compare>
+static int DotNetPickPivotAndPartition(std::vector<T>& values, int lo, int hi, Compare compare) {
     int middle = lo + ((hi - lo) >> 1);
-    SwapIfGreater(values, lo, middle);
-    SwapIfGreater(values, lo, hi);
-    SwapIfGreater(values, middle, hi);
-
-    NoteNode* pivot = values[middle];
+    SwapIfGreater(values, lo, middle, compare);
+    SwapIfGreater(values, lo, hi, compare);
+    SwapIfGreater(values, middle, hi, compare);
+    T pivot = values[middle];
     std::swap(values[middle], values[hi - 1]);
     int left = lo;
     int right = hi - 1;
     while (left < right) {
-        while (CompareFloat(values[++left]->info.time, pivot->info.time) < 0) {
-        }
-        while (CompareFloat(pivot->info.time, values[--right]->info.time) < 0) {
-        }
-        if (left >= right) {
-            break;
-        }
+        while (compare(values[++left], pivot) < 0) {}
+        while (compare(pivot, values[--right]) < 0) {}
+        if (left >= right) break;
         std::swap(values[left], values[right]);
     }
-    if (left != hi - 1) {
-        std::swap(values[left], values[hi - 1]);
-    }
+    if (left != hi - 1) std::swap(values[left], values[hi - 1]);
     return left;
 }
 
-static void DotNetIntroSort(std::vector<NoteNode*>& values, int lo, int hi, int depthLimit) {
+template<typename T, typename Compare>
+static void DotNetIntroSort(std::vector<T>& values, int lo, int hi, int depthLimit, Compare compare) {
     while (hi > lo) {
-        int partitionSize = hi - lo + 1;
-        if (partitionSize <= 16) {
-            if (partitionSize == 1) {
-                return;
-            }
-            if (partitionSize == 2) {
-                SwapIfGreater(values, lo, hi);
-                return;
-            }
-            if (partitionSize == 3) {
-                SwapIfGreater(values, lo, hi - 1);
-                SwapIfGreater(values, lo, hi);
-                SwapIfGreater(values, hi - 1, hi);
-                return;
-            }
-            DotNetInsertionSort(values, lo, hi);
+        int size = hi - lo + 1;
+        if (size <= 16) {
+            if (size == 2) SwapIfGreater(values, lo, hi, compare);
+            else if (size == 3) {
+                SwapIfGreater(values, lo, hi - 1, compare);
+                SwapIfGreater(values, lo, hi, compare);
+                SwapIfGreater(values, hi - 1, hi, compare);
+            } else if (size > 3) DotNetInsertionSort(values, lo, hi, compare);
             return;
         }
         if (depthLimit == 0) {
-            DotNetHeapSort(values, lo, hi);
+            DotNetHeapSort(values, lo, hi, compare);
             return;
         }
         --depthLimit;
-        int p = DotNetPickPivotAndPartition(values, lo, hi);
-        DotNetIntroSort(values, p + 1, hi, depthLimit);
+        int p = DotNetPickPivotAndPartition(values, lo, hi, compare);
+        DotNetIntroSort(values, p + 1, hi, depthLimit, compare);
         hi = p - 1;
     }
 }
 
-static void DotNetSortByTime(std::vector<NoteNode*>& values) {
-    if (values.size() <= 1) {
-        return;
-    }
+// The game's List<T>.Sort is unstable introsort. std::sort/stable_sort do not
+// reproduce the order of tied events, which changes the final speed at a tick.
+template<typename T, typename Compare>
+static void DotNetSort(std::vector<T>& values, Compare compare) {
+    if (values.size() <= 1) return;
     int depthLimit = 0;
-    std::size_t n = values.size();
-    while (n > 1) {
-        ++depthLimit;
-        n >>= 1;
-    }
-    depthLimit = 2 * (depthLimit + 1);
-    DotNetIntroSort(values, 0, static_cast<int>(values.size()) - 1, depthLimit);
+    for (std::size_t n = values.size(); n > 1; n >>= 1) ++depthLimit;
+    DotNetIntroSort(values, 0, static_cast<int>(values.size()) - 1, 2 * (depthLimit + 1), compare);
+}
+
+static void DotNetSortByTime(std::vector<NoteNode*>& values) {
+    DotNetSort(values, [](const NoteNode* a, const NoteNode* b) {
+        return CompareFloat(a->info.time, b->info.time);
+    });
 }
 
 struct TimedLaneNotes {
@@ -642,8 +614,8 @@ struct Converter {
         MusicScore score;
         score.infos = ConvertMusicEventList();
         ConvertMusicScoreNoteList(score);
-        ResettingNotes(score);
         DotNetSortByTime(score.roots);
+        ResettingNotes(score);
         return score;
     }
 
@@ -665,9 +637,6 @@ struct Converter {
         std::istringstream input(text);
         std::string line;
         while (std::getline(input, line)) {
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
             bool white = std::all_of(line.begin(), line.end(), [](unsigned char c) { return std::isspace(c); });
             if (white) {
                 continue;
@@ -680,27 +649,29 @@ struct Converter {
 
     bool LeadHeader(const std::string& line) {
         static const std::regex ticksRegex("^#REQUEST ticks_per_beat (\\d+)");
-        static const std::regex bpmRegex("^#BPM([0-9A-Z]{2}):(.+)");
+        static const std::regex bpmRegex(R"(^#BPM([0-9A-Z]{2}):([^\n]+))");
         std::smatch match;
 
         if (Contains(line, "#REQUEST \"ticks_per_beat")) {
             std::string normalized = ReplaceAll(line, "\"", "");
             if (std::regex_search(normalized, match, ticksRegex)) {
-                ticksPerBeat = ParseInt(match[1].str(), ticksPerBeat);
+                ticksPerBeat = ParseInt(match[1].str());
+            } else {
+                throw std::invalid_argument("Invalid ticks_per_beat request.");
             }
             return false;
         }
         if (Contains(line, "#TIL00")) {
-            LoadTimedRatioInfo(line, "#TIL00:", highSpeedInfos, DefaultSpeedRatio);
+            LoadTimedRatioInfo(line, "#TIL00:", highSpeedInfos);
             return true;
         }
         if (Contains(line, "#VOLUME")) {
-            LoadTimedRatioInfo(line, "#VOLUME:", volumeInfos, DefaultSeVolume);
+            LoadTimedRatioInfo(line, "#VOLUME:", volumeInfos);
             return true;
         }
         if (Contains(line, "#BPM")) {
             if (std::regex_match(line, match, bpmRegex)) {
-                bpmMap[match[1].str()] = ParseFloat(match[2].str(), DefaultBpm);
+                bpmMap[match[1].str()] = ParseFloat(match[2].str());
             }
             return false;
         }
@@ -708,18 +679,21 @@ struct Converter {
     }
 
     void LoadTimedRatioInfo(const std::string& line, const std::string& prefix,
-        std::vector<TimedRatioInfo>& target, float defaultValue) {
-        static const std::regex ratioRegex(R"((\d+)'(\d+):([-+]?(?:\d+(?:\.\d*)?|\.\d+))(?:\r|$))");
+        std::vector<TimedRatioInfo>& target) {
+        // Preserve the game's regex (including the unescaped dot and required
+        // CR terminator), rather than broadening the accepted SUS dialect.
+        static const std::regex ratioRegex(R"((\d*)'([0-9]*):([-+]?\d*[^\n]\d*)[\r])");
         std::string normalized = ReplaceAll(line, "\"", "");
-        normalized = ReplaceAll(normalized, prefix, "");
-        normalized = ReplaceAll(normalized, ",", "\r");
+        normalized = ReplaceAll(normalized, prefix + " ", "");
+        normalized = ReplaceAll(normalized, ", ", "\r");
+        target.clear();
         std::sregex_iterator it(normalized.begin(), normalized.end(), ratioRegex);
         std::sregex_iterator end;
         for (; it != end; ++it) {
             target.push_back({
-                ParseInt((*it)[1].str(), 0),
-                ParseInt((*it)[2].str(), 0),
-                ParseFloat((*it)[3].str(), defaultValue)
+                ParseInt((*it)[1].str()),
+                ParseInt((*it)[2].str()),
+                ParseFloat((*it)[3].str())
             });
         }
     }
@@ -742,9 +716,10 @@ struct Converter {
         }
 
         if (header.size() == 5 && isLowerSusChar(header[3]) && isLowerSusChar(header[4])) {
-            int eventBar = ParseInt(measure, 0);
+            int eventBar = ParseInt(measure);
             std::string eventType = header.substr(3, 2);
-            std::string data = ReplaceAll(line.substr(colon + 1), "\t", "");
+            std::string data = ReplaceAll(line.substr(colon + 1), "\r", "");
+            if (!Contains(data, ",")) data = ReplaceAll(data, " ", "");
             bool skipEventDataWithSpeedRatio = Contains(data, ",") && (eventType == "02" || eventType == "08");
             if (!skipEventDataWithSpeedRatio && eventType == "02") {
                 CreateTimeSignatureEventBarData(eventBar, data);
@@ -752,7 +727,7 @@ struct Converter {
                 auto parsed = ParseNoteValues(data);
                 CreateBpmEventBarData(eventBar, parsed.values);
             } else if (!skipEventDataWithSpeedRatio && eventType.size() >= 2) {
-                int laneType = ParseSusDigit(eventType[0]);
+                int laneType = ParseInt(eventType.substr(0, 1));
                 int lane = GetNoteLine(eventType.substr(1, 1));
                 auto parsed = ParseNoteValues(data);
                 CreateNoteBarData(eventBar, laneType, lane, parsed.values, parsed.speedRatios, -1);
@@ -760,11 +735,11 @@ struct Converter {
         }
         if (header.size() == 6 && header[3] >= '0' && header[3] <= '9'
             && isLowerSusChar(header[4]) && isLowerSusChar(header[5])) {
-            int bar = ParseInt(measure, 0);
+            int bar = ParseInt(measure);
             int laneType = ParseSusDigit(header[3]);
             int lane = GetNoteLine(header.substr(4, 1));
-            int longNo = ParseBase36Int(header.substr(5, 1), -1);
-            auto parsed = ParseNoteValues(ReplaceAll(line.substr(colon + 1), "\t", ""));
+            int longNo = ParseHexInt(header.substr(5, 1));
+            auto parsed = ParseNoteValues(ReplaceAll(line.substr(colon + 1), "\r", ""));
             CreateNoteBarData(bar, laneType, lane, parsed.values, parsed.speedRatios, longNo);
         }
     }
@@ -786,22 +761,14 @@ struct Converter {
             std::sregex_iterator it(data.begin(), data.end(), speedRegex);
             std::sregex_iterator end;
             for (; it != end; ++it) {
-                parsed.values.push_back(ToLower((*it)[1].str()));
-                parsed.speedRatios.push_back(ParseFloat((*it)[2].str(), DefaultSpeedRatio));
+                parsed.values.push_back((*it)[1].str());
+                parsed.speedRatios.push_back(ParseFloat((*it)[2].str()));
             }
             parsed.hasSpeedRatios = true;
             return parsed;
         }
-        for (std::size_t i = 0; i < data.size();) {
-            while (i < data.size() && std::isspace(static_cast<unsigned char>(data[i]))) {
-                ++i;
-            }
-            if (i + 1 >= data.size() || !IsSusChar(data[i]) || !IsSusChar(data[i + 1])) {
-                ++i;
-                continue;
-            }
-            parsed.values.push_back(ToLower(data.substr(i, 2)));
-            i += 2;
+        for (std::size_t i = 0; i < data.size(); i += 2) {
+            parsed.values.push_back(data.substr(i, 2));
         }
         parsed.hasSpeedRatios = false;
         return parsed;
@@ -810,7 +777,7 @@ struct Converter {
     void CreateTimeSignatureEventBarData(int bar, const std::string& data) {
         bool white = std::all_of(data.begin(), data.end(), [](unsigned char c) { return std::isspace(c); });
         if (!white) {
-            timeSignatures.push_back({ ParseFloat(data, DefaultTimeSignature), bar });
+            timeSignatures.push_back({ ParseFloat(data), bar });
         }
     }
 
@@ -823,11 +790,7 @@ struct Converter {
             if (value == "00") {
                 continue;
             }
-            auto upper = ToUpper(value);
-            auto it = bpmMap.find(upper);
-            if (it == bpmMap.end()) {
-                it = bpmMap.find(value);
-            }
+            auto it = bpmMap.find(value);
             if (it != bpmMap.end()) {
                 bpmInfos.push_back({ it->second, bar, static_cast<float>(i) / static_cast<float>(values.size()) });
             }
@@ -844,8 +807,9 @@ struct Converter {
             if (value.empty() || value == "00") {
                 continue;
             }
-            int noteCode = ParseSusDigit(value[0]);
-            int width = value.size() > 1 ? GetNoteWidth(value.substr(1, 1)) : -1;
+            int noteCode = ParseInt(value.substr(0, 1));
+            if (value.size() < 2) throw std::invalid_argument("Incomplete SUS note token.");
+            int width = GetNoteWidth(value.substr(1, 1));
             float barProgress = static_cast<float>(i) / static_cast<float>(values.size());
             float speedRatio = i < speedRatios.size() ? speedRatios[i] : DefaultSpeedRatio;
 
@@ -971,111 +935,95 @@ struct Converter {
         return it == source.end() ? nullptr : it->second.Find(lane);
     }
 
+
     std::vector<MusicScoreInfo> ConvertMusicEventList() {
         struct Event {
-            int barIndex = 0;
-            float progress = 0.0f;
-            int priority = 0;
-            ScoreEventType type = ScoreEventType::BPM;
-            float value = 0.0f;
+            int barIndex;
+            float barProgress;
+            int tickOffset;
+            ScoreEventType type;
+            float value;
         };
-
+        // iOS 7.1.0, 0x2C2FC58 / 0x2C31740. The source-list sort and the
+        // subsequent combined sort are both observable for duplicate events.
+        auto signatures = timeSignatures;
+        auto bpms = bpmInfos;
+        auto speeds = highSpeedInfos;
+        auto volumes = volumeInfos;
+        DotNetSort(signatures, [](const TimeSignatureInfo& a, const TimeSignatureInfo& b) {
+            return (a.startBarIndex > b.startBarIndex) - (a.startBarIndex < b.startBarIndex);
+        });
+        DotNetSort(bpms, [](const BpmInfo& a, const BpmInfo& b) {
+            if (a.bar != b.bar) return (a.bar > b.bar) - (a.bar < b.bar);
+            return CompareFloat(a.barProgress, b.barProgress);
+        });
+        auto compareRatio = [](const TimedRatioInfo& a, const TimedRatioInfo& b) {
+            if (a.barIndex != b.barIndex) return (a.barIndex > b.barIndex) - (a.barIndex < b.barIndex);
+            return (a.tickOffset > b.tickOffset) - (a.tickOffset < b.tickOffset);
+        };
+        DotNetSort(speeds, compareRatio);
+        DotNetSort(volumes, compareRatio);
         std::vector<Event> events;
-        bool hasTimeSignatureAtZero = std::any_of(timeSignatures.begin(), timeSignatures.end(), [](const TimeSignatureInfo& info) {
-            return info.startBarIndex == 0;
+        for (const auto& s : signatures) events.push_back({s.startBarIndex, 0.0f, 0, ScoreEventType::TimeSignature, s.timeSignature});
+        for (const auto& s : speeds) events.push_back({s.barIndex, 0.0f, s.tickOffset, ScoreEventType::HighSpeed, s.value});
+        for (const auto& s : volumes) events.push_back({s.barIndex, 0.0f, s.tickOffset, ScoreEventType::SeVolume, s.value});
+        for (const auto& b : bpms) events.push_back({b.bar, b.barProgress, 0, ScoreEventType::BPM, b.bpm});
+        auto progress = [&](const Event& event) {
+            if (event.type == ScoreEventType::TimeSignature) return -100.0f;
+            if (event.type == ScoreEventType::BPM) return event.barProgress;
+            return GetTickOffsetBarProgress(event.barIndex, event.tickOffset, signatures);
+        };
+        DotNetSort(events, [&](const Event& a, const Event& b) {
+            if (a.barIndex != b.barIndex) return (a.barIndex > b.barIndex) - (a.barIndex < b.barIndex);
+            return CompareFloat(progress(a), progress(b));
         });
-        if (!hasTimeSignatureAtZero) {
-            events.push_back({ 0, 0.0f, 0, ScoreEventType::TimeSignature, DefaultTimeSignature });
-        }
-        for (const auto& info : timeSignatures) {
-            events.push_back({ info.startBarIndex, 0.0f, 0, ScoreEventType::TimeSignature, info.timeSignature });
-        }
-
-        bool hasBpmAtZero = std::any_of(bpmInfos.begin(), bpmInfos.end(), [](const BpmInfo& info) {
-            return info.bar == 0 && Approximately(info.barProgress, 0.0f);
-        });
-        if (!hasBpmAtZero) {
-            events.push_back({ 0, 0.0f, 1, ScoreEventType::BPM, DefaultBpm });
-        }
-        for (const auto& info : bpmInfos) {
-            events.push_back({ info.bar, info.barProgress, 1, ScoreEventType::BPM, info.bpm });
-        }
-        for (const auto& info : highSpeedInfos) {
-            events.push_back({ info.barIndex, GetTickOffsetBarProgress(info.barIndex, info.tickOffset), 2, ScoreEventType::HighSpeed, info.value });
-        }
-        for (const auto& info : volumeInfos) {
-            events.push_back({ info.barIndex, GetTickOffsetBarProgress(info.barIndex, info.tickOffset), 3, ScoreEventType::SeVolume, info.value });
-        }
-
-        std::sort(events.begin(), events.end(), [](const Event& left, const Event& right) {
-            if (left.barIndex != right.barIndex) return left.barIndex < right.barIndex;
-            if (!Approximately(left.progress, right.progress)) return left.progress < right.progress;
-            return left.priority < right.priority;
-        });
-
+        MusicScoreInfo current;
         std::vector<MusicScoreInfo> result;
-        float bpm = DefaultBpm;
-        float timeSignature = DefaultTimeSignature;
-        float speedRatio = DefaultSpeedRatio;
-        float seVolume = DefaultSeVolume;
-        std::size_t index = 0;
-        while (index < events.size()) {
-            int bar = events[index].barIndex;
-            float progress = std::max(0.0f, events[index].progress);
-            while (index < events.size()
-                && events[index].barIndex == bar
-                && Approximately(std::max(0.0f, events[index].progress), progress)) {
-                const Event& event = events[index];
-                switch (event.type) {
-                case ScoreEventType::TimeSignature: timeSignature = event.value; break;
-                case ScoreEventType::BPM: bpm = event.value; break;
-                case ScoreEventType::HighSpeed: speedRatio = event.value; break;
-                case ScoreEventType::SeVolume: seVolume = event.value; break;
-                }
-                ++index;
+        for (const auto& event : events) {
+            float barProgress = event.type == ScoreEventType::TimeSignature ? 0.0f
+                : event.type == ScoreEventType::BPM ? event.barProgress
+                : F32(F32(static_cast<float>(event.tickOffset) / current.timeSignature) / static_cast<float>(ticksPerBeat));
+            auto existing = std::find_if(result.begin(), result.end(), [&](const MusicScoreInfo& info) {
+                return info.bar == event.barIndex && info.barProgress == barProgress;
+            });
+            if (existing != result.end()) result.erase(existing);
+            current.bar = event.barIndex;
+            current.barProgress = barProgress;
+            switch (event.type) {
+            case ScoreEventType::TimeSignature: current.timeSignature = event.value; break;
+            case ScoreEventType::BPM: current.bpm = event.value; break;
+            case ScoreEventType::HighSpeed: current.speedRatio = event.value; break;
+            case ScoreEventType::SeVolume: current.seVolume = event.value; break;
             }
-            result.push_back({ bar, progress, 0.0f, bpm, timeSignature, speedRatio, seVolume });
-        }
-        if (result.empty() || result.front().bar != 0 || !Approximately(result.front().barProgress, 0.0f)) {
-            result.insert(result.begin(), { 0, 0.0f, 0.0f, DefaultBpm, DefaultTimeSignature, DefaultSpeedRatio, DefaultSeVolume });
+            result.push_back(current);
         }
         CalcTime(result);
         return result;
     }
 
-    float GetTickOffsetBarProgress(int barIndex, int tickOffset) const {
-        float timeSignature = DefaultTimeSignature;
-        std::vector<TimeSignatureInfo> sorted = timeSignatures;
-        std::sort(sorted.begin(), sorted.end(), [](const TimeSignatureInfo& a, const TimeSignatureInfo& b) {
-            return a.startBarIndex < b.startBarIndex;
-        });
-        for (const auto& info : sorted) {
-            if (info.startBarIndex > barIndex) {
-                break;
-            }
-            timeSignature = info.timeSignature;
+    float GetTickOffsetBarProgress(int barIndex, int tickOffset, const std::vector<TimeSignatureInfo>& signatures) const {
+        if (signatures.empty()) throw std::runtime_error("A time signature is required for timed speed/volume events.");
+        float signature = signatures[0].timeSignature;
+        for (std::size_t i = 1; i < signatures.size(); ++i) {
+            if (signatures[i].startBarIndex > barIndex) break;
+            signature = signatures[i].timeSignature;
         }
-        float barTicks = timeSignature * static_cast<float>(ticksPerBeat);
-        return barTicks <= 0.0f ? 0.0f : static_cast<float>(tickOffset) / barTicks;
+        return F32(F32(static_cast<float>(tickOffset) / signature) / static_cast<float>(ticksPerBeat));
     }
 
     static void CalcTime(std::vector<MusicScoreInfo>& infos) {
-        if (infos.empty()) {
-            return;
-        }
-        std::sort(infos.begin(), infos.end(), [](const MusicScoreInfo& a, const MusicScoreInfo& b) {
-            if (a.bar != b.bar) return a.bar < b.bar;
-            return a.barProgress < b.barProgress;
-        });
-        float time = 0.0f;
+        if (infos.empty()) return;
+        // 0x2C31D9C: two products and their sum, not a combined deltaBars.
         MusicScoreInfo previous = infos[0];
-        infos[0].time = 0.0f;
+        float duration = F32(F32(previous.timeSignature * 60.0f) / previous.bpm);
+        float time = F32(F32(duration * static_cast<float>(previous.bar)) + F32(previous.barProgress * duration));
+        infos[0].time = time;
         for (std::size_t i = 1; i < infos.size(); ++i) {
             MusicScoreInfo current = infos[i];
-            float deltaBars = F32(F32(static_cast<float>(current.bar - previous.bar) + current.barProgress) - previous.barProgress);
-            float bpm = previous.bpm <= 0.0f ? DefaultBpm : previous.bpm;
-            float deltaTime = F32(F32(F32(deltaBars * previous.timeSignature) * 60.0f) / bpm);
-            time = F32(time + deltaTime);
+            duration = F32(F32(previous.timeSignature * 60.0f) / previous.bpm);
+            float delta = F32(F32(duration * static_cast<float>(current.bar - previous.bar))
+                + F32(F32(current.barProgress - previous.barProgress) * duration));
+            time = F32(time + delta);
             current.time = time;
             infos[i] = current;
             previous = current;
@@ -1134,12 +1082,6 @@ struct Converter {
         int id = 0;
         ConvertNoteInfoDictionary(noteInfoDict, score, id, false);
         ConvertNoteInfoDictionary(guideInfoDict, score, id, true);
-        for (auto& entry : tmpLong) {
-            SortNoteLists(entry.second);
-        }
-        for (auto& entry : tmpGuide) {
-            SortNoteLists(entry.second);
-        }
     }
 
     void ConvertNoteInfoDictionary(std::map<float, TimedLaneNotes>& source, MusicScore& score, int& id, bool guideDictionary) {
@@ -1204,40 +1146,39 @@ struct Converter {
     }
 
     void ConvertNormalNote(MusicScore& score, int& id, const NoteInfo& noteInfo, const MusicScoreInfo& info, int laneStart, int laneEnd) {
-        InternalNoteKind kind = noteInfo.isSkip ? InternalNoteKind::HiddenConnection : InternalNoteKind::Normal;
-        NoteCategory category = noteInfo.category;
-        NoteNode* note = NewNode(score, info, id++, laneStart, laneEnd, category, noteInfo.type,
-            noteInfo.speedRatio, NoteDirection::Default,
-            noteInfo.isSkip ? noteInfo.lineType : NoteLineType::Linear,
-            kind, !noteInfo.isSkip);
-        if (noteInfo.isSkip) {
-            note->isSkip = true;
-            note->hasJudgment = false;
-        }
+        NoteNode* note = NewNode(score, info, id++, laneStart, laneEnd, noteInfo.category, noteInfo.type,
+            noteInfo.speedRatio, NoteDirection::Default, NoteLineType::Linear, InternalNoteKind::Normal, true);
         LongJoinCheck(score, noteInfo, note);
     }
 
     void ConvertFlickNote(MusicScore& score, int& id, const NoteInfo& noteInfo, const MusicScoreInfo& info, int laneStart, int laneEnd) {
         NoteNode* note = NewNode(score, info, id++, laneStart, laneEnd, noteInfo.category, noteInfo.type,
-            noteInfo.speedRatio, noteInfo.direction, noteInfo.lineType, InternalNoteKind::Flick, true);
+            noteInfo.speedRatio, ImportDirection(noteInfo.direction), NoteLineType::Linear, InternalNoteKind::Flick, true);
         LongJoinCheck(score, noteInfo, note);
     }
 
     void ConvertFrictionFlickNote(MusicScore& score, int& id, const NoteInfo& noteInfo, const MusicScoreInfo& info, int laneStart, int laneEnd) {
         NoteNode* note = NewNode(score, info, id++, laneStart, laneEnd, noteInfo.category, noteInfo.type,
-            noteInfo.speedRatio, noteInfo.direction, noteInfo.lineType, InternalNoteKind::FrictionFlick, true);
+            noteInfo.speedRatio, ImportDirection(noteInfo.direction), NoteLineType::Linear, InternalNoteKind::FrictionFlick, true);
         LongJoinCheck(score, noteInfo, note);
+    }
+
+    NoteDirection ImportDirection(NoteDirection direction) const {
+        if (!options.mirror) return direction;
+        if (direction == NoteDirection::Left) return NoteDirection::Right;
+        if (direction == NoteDirection::Right) return NoteDirection::Left;
+        return NoteDirection::Default;
     }
 
     void ConvertFrictionNote(MusicScore& score, int& id, const NoteInfo& noteInfo, const MusicScoreInfo& info, int laneStart, int laneEnd) {
         NoteNode* note = NewNode(score, info, id++, laneStart, laneEnd, noteInfo.category, noteInfo.type,
-            noteInfo.speedRatio, NoteDirection::Default, noteInfo.lineType, InternalNoteKind::Friction, true);
+            noteInfo.speedRatio, NoteDirection::Default, NoteLineType::Linear, InternalNoteKind::Friction, true);
         LongJoinCheck(score, noteInfo, note);
     }
 
     void ConvertFrictionHideNote(MusicScore& score, int& id, const NoteInfo& noteInfo, const MusicScoreInfo& info, int laneStart, int laneEnd) {
         NoteNode* note = NewNode(score, info, id++, laneStart, laneEnd, noteInfo.category, noteInfo.type,
-            noteInfo.speedRatio, NoteDirection::Default, noteInfo.lineType, InternalNoteKind::FrictionHide, false);
+            noteInfo.speedRatio, NoteDirection::Default, NoteLineType::Linear, InternalNoteKind::FrictionHide, false);
         LongJoinCheck(score, noteInfo, note);
     }
 
@@ -1250,8 +1191,11 @@ struct Converter {
 
     void ConvertConnectionNote(MusicScore& score, int& id, const NoteInfo& noteInfo, const MusicScoreInfo& info,
         int laneStart, int laneEnd, InternalNoteKind kind, NoteCategory category, bool hasJudgment) {
-        NoteNode* note = NewNode(score, info, id++, laneStart, laneEnd, category, noteInfo.type,
+        auto parent = tmpLong.find(noteInfo.longNo);
+        NoteType type = parent != tmpLong.end() ? parent->second->type : noteInfo.type;
+        NoteNode* note = NewNode(score, info, id++, laneStart, laneEnd, category, type,
             noteInfo.speedRatio, NoteDirection::Default, noteInfo.lineType, kind, hasJudgment);
+        note->isSkip = noteInfo.isSkip;
         LongConnectionCheck(score, noteInfo, note);
     }
 
@@ -1263,91 +1207,62 @@ struct Converter {
 
     void ConvertGuideEndNote(MusicScore& score, int& id, const NoteInfo& noteInfo, const MusicScoreInfo& info, int laneStart, int laneEnd) {
         NoteNode* note = NewNode(score, info, id++, laneStart, laneEnd, noteInfo.category, noteInfo.type,
-            noteInfo.speedRatio, NoteDirection::Default, noteInfo.lineType, InternalNoteKind::GuideEnd, false);
+            noteInfo.speedRatio, NoteDirection::Default, NoteLineType::Linear, InternalNoteKind::GuideEnd, false);
         GuideJoinCheck(score, noteInfo, note);
     }
 
     void ConvertGuideHiddenNote(MusicScore& score, int& id, const NoteInfo& noteInfo, const MusicScoreInfo& info, int laneStart, int laneEnd) {
-        NoteNode* note = NewNode(score, info, id++, laneStart, laneEnd, noteInfo.category, noteInfo.type,
+        auto parent = tmpGuide.find(noteInfo.longNo);
+        NoteType type = parent != tmpGuide.end() ? parent->second->type : noteInfo.type;
+        NoteNode* note = NewNode(score, info, id++, laneStart, laneEnd, noteInfo.category, type,
             noteInfo.speedRatio, NoteDirection::Default, noteInfo.lineType, InternalNoteKind::GuideHiddenConnection, false);
-        GuideJoinCheck(score, noteInfo, note);
+        note->isSkip = noteInfo.isSkip;
+        GuideConnectionCheck(score, noteInfo, note);
     }
 
-    void LongJoinCheck(MusicScore& score, const NoteInfo& noteInfo, NoteNode* note) {
-        if (noteInfo.longNo == -1) {
-            score.roots.push_back(note);
-            return;
-        }
 
-        if ((note->kind == InternalNoteKind::Long
-                || note->kind == InternalNoteKind::FrictionLong
-                || note->kind == InternalNoteKind::FrictionHideLong)
-            && (noteInfo.category == NoteCategory::Long
-                || noteInfo.category == NoteCategory::FrictionLong
-                || noteInfo.category == NoteCategory::FrictionHideLong)) {
+    void LongJoinCheck(MusicScore& score, const NoteInfo& noteInfo, NoteNode* note) {
+        auto active = tmpLong.find(noteInfo.longNo);
+        if (active != tmpLong.end()) {
+            NoteNode* parent = active->second;
+            AddComboNote(score, note, parent);
+            AddNoteListAndSetupChildNote(parent, note);
+            SetParentNote(note, parent);
+            tmpLong.erase(active);
+        }
+        if (note->kind == InternalNoteKind::Long || note->kind == InternalNoteKind::FrictionLong
+            || note->kind == InternalNoteKind::FrictionHideLong) {
             tmpLong[noteInfo.longNo] = note;
             score.roots.push_back(note);
-            return;
-        }
-
-        LongConnectionCheck(score, noteInfo, note);
-        if (note->parent != nullptr) {
-            AddComboNote(score, note, note->parent);
+        } else if (note->parent == nullptr) {
+            score.roots.push_back(note);
         }
     }
 
     void GuideJoinCheck(MusicScore& score, const NoteInfo& noteInfo, NoteNode* note) {
-        if (noteInfo.longNo == -1) {
-            score.roots.push_back(note);
-            return;
+        auto active = tmpGuide.find(noteInfo.longNo);
+        if (active != tmpGuide.end()) {
+            NoteNode* parent = active->second;
+            AddNoteListAndSetupChildNote(parent, note);
+            SetParentNote(note, parent);
+            tmpGuide.erase(active);
         }
-
-        if (note->kind == InternalNoteKind::Guide && noteInfo.category == NoteCategory::Guide) {
+        if (note->kind == InternalNoteKind::Guide) {
             tmpGuide[noteInfo.longNo] = note;
             score.roots.push_back(note);
-            return;
+        } else if (note->parent == nullptr) {
+            score.roots.push_back(note);
         }
-
-        GuideConnectionCheck(score, noteInfo, note);
     }
 
-    void LongConnectionCheck(MusicScore& score, const NoteInfo& noteInfo, NoteNode* note) {
+    void LongConnectionCheck(MusicScore&, const NoteInfo& noteInfo, NoteNode* note) {
         auto it = tmpLong.find(noteInfo.longNo);
-        if (noteInfo.longNo == -1 || it == tmpLong.end()) {
-            score.roots.push_back(note);
-            return;
-        }
-
-        NoteNode* parent = it->second;
-        if (noteInfo.category == NoteCategory::Connection
-            || noteInfo.category == NoteCategory::Hidden
-            || noteInfo.category == NoteCategory::Skip) {
-            AddConnectionNote(parent, note);
-            if (noteInfo.isSkip) {
-                note->isSkip = true;
-            }
-        } else {
-            SetParentNote(note, parent);
-            AddNoteListAndSetupChildNote(parent, note);
-        }
-        SortNoteLists(parent);
+        if (it != tmpLong.end()) AddConnectionNote(it->second, note);
     }
 
-    void GuideConnectionCheck(MusicScore& score, const NoteInfo& noteInfo, NoteNode* note) {
+    void GuideConnectionCheck(MusicScore&, const NoteInfo& noteInfo, NoteNode* note) {
         auto it = tmpGuide.find(noteInfo.longNo);
-        if (noteInfo.longNo == -1 || it == tmpGuide.end()) {
-            score.roots.push_back(note);
-            return;
-        }
-
-        NoteNode* parent = it->second;
-        if (noteInfo.category == NoteCategory::GuideHidden) {
-            AddConnectionNote(parent, note);
-        } else {
-            SetParentNote(note, parent);
-            AddNoteListAndSetupChildNote(parent, note);
-        }
-        SortNoteLists(parent);
+        if (it != tmpGuide.end()) AddConnectionNote(it->second, note);
     }
 
     void SetParentNote(NoteNode* note, NoteNode* parent) {
@@ -1424,18 +1339,20 @@ struct Converter {
             MusicScoreInfo comboInfo = GenerateNoteMusicScoreInfo(i / beat, static_cast<float>(i % beat) / static_cast<float>(beat), score.infos);
             NoteNode* combo = NewNode(score, comboInfo, 0, 0, 0, NoteCategory::Combo, longNote->type,
                 0.0f, NoteDirection::Default, NoteLineType::Linear, InternalNoteKind::LongHoldCombo, true);
-            combo->isSkip = true;
             AddHoldCombo(longNote, combo);
         }
-        SortNoteLists(longNote);
     }
 
     static void SortNoteLists(NoteNode* parent) {
         if (parent == nullptr) {
             return;
         }
-        DotNetSortByTime(parent->noteList);
-        DotNetSortByTime(parent->viewNoteList);
+        std::stable_sort(parent->noteList.begin(), parent->noteList.end(), [](const NoteNode* a, const NoteNode* b) {
+            return a->info.time < b->info.time;
+        });
+        std::stable_sort(parent->viewNoteList.begin(), parent->viewNoteList.end(), [](const NoteNode* a, const NoteNode* b) {
+            return a->info.time < b->info.time;
+        });
     }
 
     void ResettingNotes(MusicScore& score) {
@@ -1478,7 +1395,7 @@ struct Converter {
                 continue;
             }
             float denom = F32(endNote->info.time - startNote->info.time);
-            float rawWidthProgress = denom == 0.0f ? 0.0f : F32(F32(viewNote->info.time - startNote->info.time) / denom);
+            float rawWidthProgress = F32(F32(endNote->info.time - viewNote->info.time) / denom);
             float widthProgress = F32(1.0f - Clamp01(rawWidthProgress));
             float lineProgress = GetNoteLineParentProgress(viewNote->info.time, startNote, endNote);
             float startCenter = F32(F32(startNote->laneStartF + startNote->laneEndF) * 0.5f);
@@ -1498,15 +1415,11 @@ struct Converter {
 
     static float GetNoteLineParentProgress(float time, const NoteNode* startNote, const NoteNode* endNote) {
         float duration = F32(endNote->info.time - startNote->info.time);
-        if (Approximately(duration, 0.0f)) {
-            return 1.0f;
-        }
-        float progress = Clamp01(F32(F32(time - startNote->info.time) / duration));
+        float progress = F32(1.0f - Clamp01(F32(F32(endNote->info.time - time) / duration)));
         switch (startNote->lineType) {
         case NoteLineType::EaseOut:
         {
-            float inverse = F32(1.0f - progress);
-            return F32(1.0f - F32(inverse * inverse));
+            return F32(F32(2.0f - progress) * progress);
         }
         case NoteLineType::EaseIn:
             return F32(progress * progress);

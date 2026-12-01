@@ -475,7 +475,8 @@ namespace Sekai.Live
 		{
 			if (NoteList != null)
 			{
-				NoteList.Sort((a, b) => a.MusicScoreInfo.time.CompareTo(b.MusicScoreInfo.time));
+				// 0x2D488C0 uses LINQ OrderBy, which preserves equal-time order.
+				NoteList = NoteList.OrderBy(note => note.MusicScoreInfo.time).ToList();
 			}
 
 			if (ViewNoteList != null)

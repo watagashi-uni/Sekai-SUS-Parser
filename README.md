@@ -7,6 +7,13 @@ This repository contains two implementations:
 - `SusToJsonTool`: the C#/.NET implementation.
 - `SusToJsonCpp`: a standalone C++17 implementation with CLI, library, and WebAssembly support.
 
+Both target the iOS 7.1.0 SUS import behavior, including mirror directions,
+duplicate timing events, and long-note linking. Long channels use hexadecimal
+IDs (`0-f`); `g-z` are rejected as in the original importer. Preserve SUS line
+endings: speed/volume directives use the original CRLF / comma-space rules.
+See [compatibility tests](tests/README.md) for the reference addresses, focused
+tests, and full-corpus before/after comparison commands.
+
 ## C# / .NET
 
 Requirements: [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0).

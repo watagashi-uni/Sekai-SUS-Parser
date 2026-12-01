@@ -128,11 +128,9 @@ namespace Sekai.Live
         public static float GetNoteLineParentProgress(float time, INote startNote, INote endNote)
         {
             float duration = endNote.MusicScoreInfo.time - startNote.MusicScoreInfo.time;
-            if (UnityEngine.Mathf.Approximately(duration, 0f))
-            {
-                return 1f;
-            }
-            float progress = UnityEngine.Mathf.Clamp01((time - startNote.MusicScoreInfo.time) / duration);
+            // 0x2D3A630: preserve the original single-precision subtraction
+            // order; the algebraically equivalent elapsed/duration can round differently.
+            float progress = 1f - UnityEngine.Mathf.Clamp01((endNote.MusicScoreInfo.time - time) / duration);
             return GetNoteLineCenterProgress(progress, startNote);
         }
 
@@ -141,7 +139,7 @@ namespace Sekai.Live
             t = UnityEngine.Mathf.Clamp01(t);
             return startNote?.LineType switch
             {
-                NoteLineType.EaseOut => 1f - (1f - t) * (1f - t),
+                NoteLineType.EaseOut => (2f - t) * t,
                 NoteLineType.EaseIn => t * t,
                 _ => t
             };
